@@ -24,12 +24,27 @@ final class AppController {
     @ObservationIgnored private var onboardingWindow: HostedWindowController?
     @ObservationIgnored private var loadedSetName: String?
     @ObservationIgnored private var previewWhenLoaded = false
+    @ObservationIgnored private var restarting = false
     @ObservationIgnored private let log = Logger(subsystem: "run.crafter.kliq", category: "app")
     @ObservationIgnored private let firstEventSeen = OSAllocatedUnfairLock(initialState: false)
 
     /// The default bundled profile, chosen until the user picks another one.
     private static let defaultSetName = "Cherry"
     private static let noSoundsMessage = "Kliq couldn't find its sounds. Reinstalling Kliq should bring them back."
+
+    /// The new copy opens once this process has exited: before that, `open` would only
+    /// bring this copy forward, and this copy still holds the shortcut and the event tap.
+    /// Absolute paths only, since the helper inherits no useful PATH, and the wait is
+    /// bounded so a pid that never goes away can't strand the relaunch.
+    private static let restartScript = """
+    i=0
+    while /bin/kill -0 "$1" 2>/dev/null; do
+        i=$((i+1))
+        if [ "$i" -gt 100 ]; then exit 1; fi
+        /bin/sleep 0.1
+    done
+    exec /usr/bin/open "$2"
+    """
 
     // MARK: Lifecycle
 
@@ -98,16 +113,28 @@ final class AppController {
     }
 
     func restart() {
+        guard !restarting else { return }
+        // Only a real bundle can be opened again; `swift run` and the raw binary
+        // have no .app for `open` to launch.
+        let bundle = Bundle.main.bundleURL
+        guard bundle.pathExtension == "app" else {
+            log.error("Restart skipped: Kliq is not running from an app bundle")
+            state.statusMessage = "Restart only works from the packaged Kliq.app."
+            return
+        }
+
+        restarting = true
         let reopen = Process()
         reopen.executableURL = URL(fileURLWithPath: "/bin/sh")
-        // The new copy opens once this process has exited: before that, `open` would only
-        // bring this copy forward, and this copy still holds the shortcut and the event tap.
-        reopen.arguments = ["-c", "while kill -0 \"$0\" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open \"$1\"",
-                            String(getpid()), Bundle.main.bundlePath]
+        // Positional arguments, never interpolation, so a bundle path with spaces
+        // or quotes can't change what the helper runs.
+        reopen.arguments = ["-c", Self.restartScript, "kliq-restart", String(getpid()), bundle.path]
         do {
             try reopen.run()
         } catch {
+            restarting = false
             log.error("Restart failed: \(error.localizedDescription, privacy: .public)")
+            state.statusMessage = "Kliq couldn't restart. Quit and open it again."
             return
         }
         NSApp.terminate(nil)
